@@ -1,8 +1,8 @@
 // Tunes service worker. Keeps the app shell available so the installed app opens instantly
 // and shows itself (not a browser error) when the server is unreachable.
 // Network first: a deploy is picked up on the next load. /api and /media are never cached.
-const CACHE = "tunes-shell-v6";
-const SHELL = ["/", "/style.css", "/app.js", "/manifest.json", "/icon.svg"];
+const CACHE = "tunes-shell-v11";
+const SHELL = ["/", "/style.css", "/app.js", "/manifest.json", "/icon.svg", "/cover.svg"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

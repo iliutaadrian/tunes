@@ -82,6 +82,19 @@ textarea { border-radius: var(--radius); width: 100%; min-height: 110px; resize:
 .now { position: sticky; top: calc(var(--top-h) + 20px); }
 .player { aspect-ratio: 16 / 9; background: #000; border-radius: var(--radius); overflow: hidden; }
 .player iframe, .player > div { width: 100%; height: 100%; border: 0; display: block; }
+.mini-bar { display: none; }
+/* Away from the Listen page: only the player is left, small, in the corner. */
+main.mini { margin: 0; padding: 0; }
+.mini .chips, .mini .listen > section + section, .mini .now > :not(.player) { display: none; }
+.mini .listen { display: block; }
+.mini .now { position: static; }
+.mini .player {
+  position: fixed; right: 16px; bottom: 16px; z-index: 15; width: 300px; aspect-ratio: auto;
+  border: 1px solid var(--line); background: var(--panel); box-shadow: 0 8px 30px rgba(0, 0, 0, .5);
+}
+.mini .player iframe, .mini .player > div:first-child { height: auto; aspect-ratio: 16 / 9; }
+.mini .mini-bar { display: flex; align-items: center; gap: 8px; padding: 6px 8px; height: auto; }
+.mini-bar a { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .now h1 { margin: 14px 0 4px; font-size: 19px; overflow-wrap: anywhere; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 14px 0 12px; }
 .why { margin: 0; padding-left: 18px; color: var(--muted); font-size: 13px; }
@@ -94,6 +107,10 @@ kbd { border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; backgro
 }
 .track:hover { background: var(--panel); }
 .track.on { background: var(--panel-2); }
+.track[hidden], .btn[hidden] { display: none; }
+.lib .queue-head { position: sticky; top: var(--top-h); z-index: 4; margin: 0; padding: 8px 0; background: var(--bg); flex-wrap: nowrap; }
+.lib .queue-head h2 { margin: 0; white-space: nowrap; }
+.lib .track { scroll-margin-top: calc(var(--top-h) + 56px); }
 .track img { width: 96px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; display: block; background: var(--panel-2); }
 .track strong { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .track.square { grid-template-columns: 48px minmax(0, 1fr) auto; padding: 6px 8px; }
@@ -119,6 +136,8 @@ kbd { border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; backgro
 .round.big:hover { background: #fff; color: var(--bg); transform: scale(1.04); }
 .round.big svg { width: 30px; height: 30px; }
 .round.ghost { visibility: hidden; }
+.manage { display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 10px; }
+.manage select { height: 30px; min-width: 0; max-width: 180px; padding: 0 10px; border-radius: 15px; background: var(--panel); border: 1px solid var(--line); color: var(--text); font-size: 13px; }
 .filter { height: 36px; padding: 0 14px; border-radius: 18px; background: var(--panel); border: 1px solid var(--line); min-width: 0; flex: 1; max-width: 280px; }
 .rows .row img { width: 96px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; flex: none; }
 .form { display: grid; gap: 10px; margin-bottom: 20px; }
@@ -130,6 +149,17 @@ kbd { border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; backgro
   .listen { grid-template-columns: minmax(0, 1fr); }
   .now { position: static; }
   .now.deck { position: relative; }
+  /* Library on a phone: the player stays pinned under the header, the search under it, the list scrolls beneath. */
+  .lib .now.deck { position: sticky; top: var(--top-h); z-index: 5; margin: 0 -16px; padding: 12px 16px 6px; border-width: 0 0 1px; border-radius: 0; }
+  .lib .deck .cover { max-height: 30dvh; margin: 0 auto; }
+  .lib .deck h1 { margin: 10px 0 0; font-size: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lib .deck .seek { margin-top: 8px; }
+  .lib .deck .transport { margin: 2px 0 0; }
+  .lib .deck .round.big { width: 52px; height: 52px; }
+  .lib .deck #note:empty { display: none; }
+  .lib .queue-head { top: calc(var(--top-h) + var(--deck-h, 0px)); }
+  .lib .track { scroll-margin-top: calc(var(--top-h) + var(--deck-h, 0px) + 56px); }
+  .filter { font-size: 16px; max-width: none; }
 }
 @media (max-width: 760px) {
   .nav {
@@ -138,6 +168,7 @@ kbd { border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; backgro
   }
   .nav a { padding: 8px 12px; font-size: 13px; }
   main { margin-left: 0; padding: 16px 16px 96px; }
+  .mini .player { right: 8px; bottom: calc(60px + env(safe-area-inset-bottom)); width: 220px; }
   .track { grid-template-columns: 72px minmax(0, 1fr) auto; }
   .track.square { grid-template-columns: 48px minmax(0, 1fr) auto; }
   .track.square img { width: 48px; }

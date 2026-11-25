@@ -21,6 +21,8 @@ Stdlib only (http.server + sqlite3). Config: tunes.json next to this file, or th
   POST   /api/verdict {vid, verdict: keep|skip|restore, mood, folder}
   GET    /api/history?kind=kept|skipped&offset=
   GET    /api/library?playlist=             your own playlists and the tracks of one (* for all of them)
+  DELETE /api/library/<item id>             remove a track from the library and delete its file (needs beets)
+  POST   /api/library/<item id>/move {playlist}   move a track, and its file, to another playlist (needs beets)
   GET    /art/<item id>?token=              the cover embedded in a library track
   GET    /media/<item id>?token=            the audio file of a library track (Range supported)
   GET    /api/status                        folders, downloads, library sync
@@ -204,6 +206,55 @@ def ytdlp_audio(cmd, vid, dest):
     return lines[-1]
 
 
+def clock_seconds(text):
+    """"3:45" or "1:02:03" in seconds, 0 for anything else."""
+    try:
+        total = 0
+        for part in str(text).split(":"):
+            total = total * 60 + int(part)
+        return total
+    except ValueError:
+        return 0
+
+
+_ytmusic = None
+
+
+def ytmusic():
+    """The YouTube Music client (ytmusicapi, no sign-in), made on first use."""
+    global _ytmusic
+    if _ytmusic is None:
+        try:
+            from ytmusicapi import YTMusic
+        except ImportError:
+            raise HttpError(501, "Search needs the ytmusicapi package: pip install ytmusicapi") from None
+        _ytmusic = YTMusic()
+    return _ytmusic
+
+
+def music_entries(rows):
+    """YouTube Music songs in the shape of a Mix entry: [{id, title, uploader, duration}]."""
+    entries = []
+    for r in rows or []:
+        vid = r.get("videoId") or ""
+        if not VID_RE.fullmatch(vid):
+            continue
+        artists = ", ".join(a["name"] for a in r.get("artists") or [] if a.get("name"))
+        entries.append({"id": vid, "title": r.get("title") or vid, "uploader": artists,
+                        "duration": r.get("duration_seconds") or clock_seconds(r.get("length") or r.get("duration"))})
+    return entries
+
+
+def ytmusic_search(query):
+    """Songs matching a search, best match first."""
+    return music_entries(ytmusic().search(query, filter="songs", limit=30))
+
+
+def ytmusic_radio(vid):
+    """The station YouTube Music plays after a song. The song itself comes first."""
+    return music_entries(ytmusic().get_watch_playlist(videoId=vid, limit=40).get("tracks"))
+
+
 def mp4_cover(path):
     """The cover picture embedded in an m4a file (moov > udta > meta > ilst > covr > data), or None."""
     with open(path, "rb") as f:
@@ -231,6 +282,13 @@ def mp4_cover(path):
         return f.read(end - f.tell()) or None
 
 
+def run_beet(cmd):
+    """Run one beets command. Raises RuntimeError with the end of its output when it fails."""
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+    if out.returncode != 0:
+        raise RuntimeError((out.stdout + out.stderr).strip()[-300:] or "beets failed")
+
+
 def read_only(path):
     con = sqlite3.connect("file:" + urllib.parse.quote(path) + "?mode=ro", uri=True, timeout=30)
     con.row_factory = sqlite3.Row
@@ -238,11 +296,11 @@ def read_only(path):
 
 
 # What the web app remembers between visits. Kept in data/settings.json so phone and laptop agree.
-SETTINGS = {"mood": str, "playlist": str, "shuffle": bool}
+SETTINGS = {"mood": str, "playlist": str, "shuffle": bool, "folder": str}
 
 
 class App:
-    def __init__(self, cfg, fetch_mix=None, download=None):
+    def __init__(self, cfg, fetch_mix=None, download=None, beet=None, search_music=None, fetch_radio=None):
         self.cfg = cfg
         self.state_path = os.path.join(cfg["data_dir"], "state.db")
         self.settings_path = os.path.join(cfg["data_dir"], "settings.json")
@@ -251,6 +309,8 @@ class App:
         ytdlp = cfg.get("ytdlp") or ["yt-dlp"]
         self.ytdlp = [ytdlp] if isinstance(ytdlp, str) else ytdlp
         self.fetch_mix = fetch_mix or (lambda vid: ytdlp_mix(self.ytdlp, vid))
+        self.search_music = search_music or ytmusic_search
+        self.fetch_radio = fetch_radio or ytmusic_radio
         self.music_dir = cfg.get("music_dir")
         self.folders = cfg.get("folders") or ["misc"]
         # yt-dlp may run inside a container (docker exec) that mounts the music folder elsewhere.
@@ -259,6 +319,12 @@ class App:
         # Where the library's files are on this machine, and the folder beets believes they are in.
         self.library_dir = cfg.get("library_dir")
         self.beets_dir = cfg.get("beets_dir") or "/music"
+        # The beets command that edits the library (remove, move). It may be another container's copy.
+        beets = cfg.get("beets")
+        self.beets = [beets] if isinstance(beets, str) else beets
+        self.run_beet = beet or run_beet
+        self.library_lock = threading.Lock()
+        self.library_changed = None  # when a track was last removed or moved and the import has not run since
         self.download_wake = threading.Event()
         self.rounds = queue.Queue()
         self.progress = {}       # mood id -> {"done", "total"} while a round is queued or running
@@ -329,12 +395,12 @@ class App:
             names = [p["name"] for p in playlists]
             chosen = q.get("playlist") if q.get("playlist") in names + ["*"] else (names[0] if names else None)
             rows = con.execute(
-                "SELECT i.id, i.artist, i.title, i.length, i.path " + join +
+                "SELECT i.id, i.artist, i.title, i.length, i.path, a.value AS playlist " + join +
                 "WHERE a.value = ? OR ? = '*' ORDER BY i.added DESC, i.id DESC",
                 (chosen, chosen)).fetchall()
         return {"playlists": playlists, "playlist": chosen,
                 "tracks": [{"id": r["id"], "artist": r["artist"], "title": r["title"], "length": r["length"],
-                            "playable": bool(self.track_file(r["path"]))} for r in rows]}
+                            "playlist": r["playlist"], "playable": bool(self.track_file(r["path"]))} for r in rows]}
 
     def media_file(self, item_id):
         path = self.cfg.get("beets_db")
@@ -352,6 +418,69 @@ class App:
         except (OSError, struct.error):
             data = None
         return (data, "image/png" if data.startswith(b"\x89PNG") else "image/jpeg") if data else None
+
+    # ---- library edits (beets does the work, so its database and the files always agree) ----
+
+    def library_item(self, item_id):
+        """(file path as beets stores it, playlist) of a library track. 404 when it is not there."""
+        path = self.cfg.get("beets_db")
+        row = None
+        if item_id.isdigit() and path and os.path.exists(path):
+            with contextlib.closing(read_only(path)) as con:
+                row = con.execute(
+                    "SELECT i.path, a.value AS playlist FROM items i LEFT JOIN item_attributes a "
+                    "ON a.entity_id = i.id AND a.key = 'playlist' WHERE i.id = ?", (int(item_id),)).fetchone()
+        if not row:
+            raise HttpError(404, "Unknown track")
+        return row["path"], row["playlist"]
+
+    def edit_library(self, *commands):
+        if not self.beets:
+            raise HttpError(400, "No beets command in tunes.json")
+        if self.sync_state["running"]:
+            raise HttpError(409, "The library import is running. Try again when it is done.")
+        with self.library_lock:
+            try:
+                for args in commands:
+                    self.run_beet([*self.beets, *args])
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                raise HttpError(502, f"beets: {e}"[:300])
+            finally:
+                self.library_changed = time.time()  # Plex follows with the next import
+                self.download_wake.set()
+
+    def remove_track(self, item_id):
+        """Remove a track from the library and delete its file."""
+        self.library_item(item_id)
+        self.edit_library(["remove", "-d", "-f", f"id:{item_id}"])
+        try:
+            self.library_item(item_id)
+        except HttpError:
+            return {"ok": True}
+        raise HttpError(502, "beets did not remove the track")
+
+    def move_track(self, item_id, body):
+        """Move a track to another playlist. beets renames the file into that playlist's folder."""
+        playlist = body.get("playlist")
+        _, current = self.library_item(item_id)
+        known = set(self.folders) | {p["name"] for p in self.library_tracks({})["playlists"]}
+        if not isinstance(playlist, str) or playlist not in known:
+            raise HttpError(400, "Unknown playlist")
+        if playlist != current:
+            self.edit_library(["modify", "-y", "-M", "-W", f"id:{item_id}", f"playlist={playlist}"],
+                              ["move", f"id:{item_id}"])
+            raw, now = self.library_item(item_id)
+            full = self.track_file(raw)
+            if now != playlist or not full:
+                raise HttpError(502, "beets did not move the track")
+            owner = self.cfg.get("download_owner")
+            if owner:  # beets may run as root: the new folders stay with the library's owner
+                root = os.path.realpath(self.library_dir)
+                while full != root:
+                    with contextlib.suppress(OSError):
+                        os.chown(full, *owner)
+                    full = os.path.dirname(full)
+        return {"ok": True, "playlist": playlist}
 
     # ---- moods ----
 
@@ -381,9 +510,9 @@ class App:
         if not 2 <= len(name) <= 40:
             raise HttpError(400, "Name the mood in 2 to 40 characters")
         playlist = body.get("playlist") or None
-        if playlist is not None and playlist not in self.folders:
+        if playlist is not None and playlist != "*" and playlist not in self.folders:
             raise HttpError(400, "Unknown playlist")
-        folder = body.get("folder") or playlist or self.folders[0]
+        folder = body.get("folder") or (playlist if playlist != "*" else None) or self.folders[0]
         if folder not in self.folders:
             raise HttpError(400, "Unknown folder")
         seeds = parse_seeds(body.get("seeds"))
@@ -468,7 +597,11 @@ class App:
         """One round for a mood: list the seeds' mixes, rank, replace the mood's queue."""
         mood = self.mood(mood_id)
         owned, playlists = self.library()
-        seeds = self.seeds_for(mood, playlists.get(mood["playlist"], []) if mood["playlist"] else [])
+        if mood["playlist"] == "*":  # every playlist: a mood from all of the library
+            library_seeds = [s for tracks in playlists.values() for s in tracks]
+        else:
+            library_seeds = playlists.get(mood["playlist"], []) if mood["playlist"] else []
+        seeds = self.seeds_for(mood, library_seeds)
         error, mixes, failed = None, {}, 0
         if not seeds:
             error = "No seeds: this mood needs YouTube links, or a playlist with downloaded tracks"
@@ -525,6 +658,40 @@ class App:
                     con.execute("UPDATE moods SET error = ? WHERE id = ?", (str(e)[-300:] or "Round failed", mood_id))
             with self.progress_lock:
                 self.progress.pop(mood_id, None)
+
+    # ---- search and radio (YouTube Music) ----
+
+    def offer(self, fetch, arg):
+        """Songs from YouTube Music, remembered in `tracks` so Keep works on them. `have` marks the ones
+        already in the library."""
+        try:
+            entries = fetch(arg)
+        except HttpError:
+            raise
+        except Exception as e:  # the network, or YouTube Music changed its answer
+            raise HttpError(502, f"YouTube Music did not answer: {e}"[:300]) from None
+        owned, _ = self.library()
+        with self.connect() as con:
+            con.executemany(
+                "INSERT INTO tracks (vid, title, uploader, duration) VALUES (?,?,?,?) "
+                "ON CONFLICT(vid) DO UPDATE SET title = excluded.title, uploader = excluded.uploader, "
+                "duration = excluded.duration",
+                [(e["id"], e["title"], e["uploader"], e["duration"] or None) for e in entries])
+            owned |= {r["vid"] for r in con.execute("SELECT vid FROM tracks WHERE verdict IN ('kept', 'owned')")}
+        return {"tracks": [{"vid": e["id"], "title": e["title"], "uploader": e["uploader"],
+                            "duration": e["duration"] or None, "why": [], "have": e["id"] in owned} for e in entries]}
+
+    def search(self, q):
+        query = (q.get("q") or "").strip()[:200]
+        if not query:
+            raise HttpError(400, "Type something to search for")
+        return self.offer(self.search_music, query)
+
+    def radio(self, q):
+        vid = q.get("vid") or ""
+        if not VID_RE.fullmatch(vid):
+            raise HttpError(400, "vid required")
+        return self.offer(self.fetch_radio, vid)
 
     # ---- queue and verdicts ----
 
@@ -647,7 +814,10 @@ class App:
         with self.connect() as con:
             busy = con.execute("SELECT COUNT(*) FROM downloads WHERE status IN ('queued', 'running')").fetchone()[0]
             last = con.execute("SELECT MAX(finished_at) FROM downloads WHERE status = 'done' AND synced = 0").fetchone()[0]
-        if busy or last is None or (now or time.time()) - last < quiet:
+        now = now or time.time()
+        if not busy and self.library_changed and now - self.library_changed >= quiet:
+            return True  # a track was removed or moved: the import lets Plex follow
+        if busy or last is None or now - last < quiet:
             return False
         return state["ok"] is not False or last > (state["finished_at"] or 0)
 
@@ -658,7 +828,7 @@ class App:
             failed = [dict(r) for r in con.execute(
                 "SELECT d.vid, t.title, d.error FROM downloads d LEFT JOIN tracks t ON t.vid = d.vid "
                 "WHERE d.status = 'failed' ORDER BY d.finished_at DESC LIMIT 10")]
-        return {"folders": self.folders, "downloads_enabled": bool(self.music_dir),
+        return {"folders": self.folders, "downloads_enabled": bool(self.music_dir), "library_edit": bool(self.beets),
                 "downloading": counts.get("queued", 0) + counts.get("running", 0), "failed": failed,
                 "sync": {"enabled": bool(self.cfg.get("import_cmd")), "waiting": unsynced, **self.sync_state}}
 
@@ -683,6 +853,8 @@ class App:
         if ok:
             with self.connect() as con:
                 con.execute("UPDATE downloads SET synced = 1 WHERE status = 'done' AND finished_at <= ?", (started,))
+        if self.library_changed and self.library_changed <= started:
+            self.library_changed = None
         self.sync_state = {"running": False, "ok": ok, "finished_at": int(time.time()), "tail": tail}
 
     # ---- one-off import of the old recommender's data ----
@@ -741,7 +913,7 @@ class App:
 
     # ---- routing ----
 
-    # ---- settings shared by every device (the last mood, the last playlist, shuffle) ----
+    # ---- settings shared by every device (the last mood, the last playlist, shuffle, the folder a found song is kept in) ----
     def settings(self):
         try:
             with open(self.settings_path, encoding="utf-8") as f:
@@ -790,6 +962,11 @@ class App:
                     return 200, self.remove_seed(mood_id, parts[3])
                 if (method, len(parts), parts[2:3]) == ("POST", 3, ["generate"]):
                     return 200, self.start_round(mood_id)
+            if parts[:1] == ["library"] and len(parts) > 1:
+                if route == ("DELETE", "library", 2):
+                    return 200, self.remove_track(parts[1])
+                if (method, len(parts), parts[2:3]) == ("POST", 3, ["move"]):
+                    return 200, self.move_track(parts[1], body)
             if route == ("GET", "settings", 1):
                 return 200, self.settings()
             if route == ("POST", "settings", 1):
@@ -800,6 +977,10 @@ class App:
                 return 200, self.add_mood(body)
             if route == ("GET", "queue", 1):
                 return 200, self.queue(q)
+            if route == ("GET", "search", 1):
+                return 200, self.search(q)
+            if route == ("GET", "radio", 1):
+                return 200, self.radio(q)
             if route == ("POST", "verdict", 1):
                 return 200, self.verdict(body)
             if route == ("GET", "history", 1):

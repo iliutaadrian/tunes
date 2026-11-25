@@ -41,8 +41,9 @@ Three honest reasons:
 | 👂 **Listen, then decide** | The queue plays in an embedded YouTube player, best track first. **Keep** downloads the audio into the playlist folder you pick. **Skip** removes the track for good. **Later** moves on with no verdict. Keys: `K`, `S`, `L`. |
 | 💡 **Because you have** | Every track in the queue lists the seeds that recommended it, so you can see why it is there. |
 | ⬇️ **Downloads** | Kept tracks download one at a time with `yt-dlp`, as m4a with metadata and cover embedded. A download is skipped when the disk has less than 5 GB free. The header shows how many downloads are running. |
+| 🔎 **Search and radio** | The Search tab finds any song on YouTube Music (through `ytmusicapi`, no sign-in). Pick one and it plays, followed by a radio of songs like it. **Keep** downloads the playing song without stopping it. Keys: `K` keep, `L` next. |
 | 📥 **Library import** | With `import_cmd` set, a **Send to Plex** button runs your import script for the downloaded tracks. With `auto_import_after` set, it runs by itself after downloads have been quiet for that many seconds. |
-| 📚 **Library player** | Plays the music you already own (read from the beets database): by playlist or all of it, newest first, with shuffle, a filter box, cover art and seek. It answers to media keys. Keys: `N` next, `P` previous, `space` play or pause. One button saves the playing track to the device. |
+| 📚 **Library player** | Plays the music you already own (read from the beets database): by playlist or all of it, newest first, with shuffle, a filter box, cover art and seek. It answers to media keys. Keys: `N` next, `P` previous, `space` play or pause. One button saves the playing track to the device. With `beets` set, **Move** and **Delete** change the playing track in the library and on disk. |
 | 🗂 **Kept and Skipped** | Two history pages. Kept shows the mood, the folder and the download state of each track. Skipped has a **Back to queue** button for each track. A channel with only skips is ranked lower. |
 | ⚙️ **Settings on the server** | The last mood, the last playlist and shuffle are kept in `data/settings.json` on the server, so every device opens the same way. Only the token stays in the browser. |
 | 📱 **Installable** | A web manifest and a service worker keep the app shell available, so the installed app opens at once (the service worker needs HTTPS or localhost). The API, audio and covers are never cached. |
@@ -76,11 +77,12 @@ Open `http://localhost:8792` and paste the token.
 | `music_dir` | Kept tracks land in `<music_dir>/<folder>` |
 | `folders` | Playlist folders you can keep into |
 | `beets_db`, `pinchflat_db` | Read only. Used for "already owned" and playlist seeds |
+| `beets` | Optional. The beets command, for example `["docker", "exec", "beets", "beet"]`. With it the Library tab can delete a track or move it to another playlist. beets changes its database and the file together |
 | `library_dir` | Where the library's audio files are on this machine. Without it the Library tab lists tracks but cannot play them |
 | `beets_dir` | The folder beets believes the library is in, for absolute paths in its DB (default `/music`) |
 | `seeds_per_round` | Seeds sampled per round (default 40) |
 | `queue_size` | Tracks kept per round (default 50) |
-| `ytdlp` | The yt-dlp command (default `["yt-dlp"]`). It can be another container's copy: `["docker", "exec", "pinchflat", "yt-dlp"]` |
+| `ytdlp` | The yt-dlp command (default `["yt-dlp"]`). It can be another container's copy: `["docker", "exec", "pinchflat", "yt-dlp"]`. When YouTube asks to "confirm you're not a bot", add a signed-in cookie file kept in the data folder: `["yt-dlp", "--cookies", "/app/data/youtube-cookies.txt"]` |
 | `ytdlp_music_dir` | `music_dir` as that yt-dlp sees it, when it runs in a container |
 | `download_owner` | Optional `[uid, gid]` for downloaded files |
 | `import_cmd` | Optional command behind the "Send to Plex" button |

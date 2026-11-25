@@ -2,13 +2,19 @@
 (() => {
   "use strict";
   const view = document.getElementById("view");
+  const listenView = document.getElementById("listenView");
   const statusBar = document.getElementById("statusBar");
   const TOKEN_KEY = "tunes.token";
   let prefs = {};          // settings kept on the server (data/settings.json), the same on every device
   let player = null;       // active YouTube player, if any
   let renderId = 0;        // guards against a slow page landing after a newer one
-  let listen = null;       // state of the Listen page: { mood, tracks, at, folder }
+  let listen = null;       // state of the Listen page: { mood, tracks, at, errors }. It outlives the page while its player runs
+  let onListen = false;    // the Listen page is the one on screen
   let lib = null;          // state of the Library page: { tracks, order, pos, shuffle, errors }
+  let found = null;        // the last search: { q, tracks }
+  // A song picked in Search plays as a radio: a station whose "mood" id is "radio-<video id>".
+  const RADIO = "radio-";
+  const isRadio = () => !!listen && String(listen.mood.id).startsWith(RADIO);
   let pollTimer = null;
 
   // ---------- helpers ----------
@@ -24,6 +30,7 @@
     save: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4h2v8.2l3.3-3.3 1.4 1.4L12 16l-5.7-5.7 1.4-1.4L11 12.2zM5 18h14v2H5z"/></svg>',
     shuffle: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.6 9.2 5.4 4 4 5.4l5.2 5.2zM14.5 4l2 2L4 18.6 5.4 20 18 7.5l2 2V4zm.3 9.4-1.4 1.4 3.1 3.1-2 2.1H20v-5.5l-2 2z"/></svg>',
   };
+  const NO_COVER = "/cover.svg";  // shown for a library track with no cover of its own
   const thumb = (vid) => `https://i.ytimg.com/vi/${esc(vid)}/mqdefault.jpg`;
 
   async function api(path, opts = {}) {
@@ -46,7 +53,8 @@
   }
 
   function askToken() {
-    stopPlayer();
+    closeListen();
+    layout(false);
     view.innerHTML = `<h1>Token</h1><p class="sub">Paste the app token from tunes.json. It is stored only in this browser.</p>
       <form class="inline" id="tokenForm"><input type="password" id="tokenInput" placeholder="App token" autocomplete="off" aria-label="App token">
       <button class="btn">Save</button></form>`;
@@ -73,8 +81,9 @@
 
   function fail(err) {
     if (err.message === "Token required") return;
-    view.querySelector(".error.flash")?.remove();
-    view.insertAdjacentHTML("afterbegin", `<p class="error flash" role="alert">${esc(err.message)}</p>`);
+    const page = view.hidden ? listenView : view;
+    page.querySelector(".error.flash")?.remove();
+    page.insertAdjacentHTML("afterbegin", `<p class="error flash" role="alert">${esc(err.message)}</p>`);
   }
 
   const options = (list, chosen) => list.map((f) => `<option${f === chosen ? " selected" : ""}>${esc(f)}</option>`).join("");
@@ -97,34 +106,31 @@
   }
 
   // ---------- Listen ----------
-  async function listenPage(moodArg) {
-    const mine = renderId;
-    const [{ moods }, status] = await Promise.all([api("moods"), refreshStatus()]);
-    if (mine !== renderId) return;
-    if (!moods.length) { view.innerHTML = `<p class="empty">No moods yet. <a href="#/moods"><u>Add one</u></a> to get recommendations.</p>`; return; }
-    const wanted = moodArg || prefs.mood;
-    const mood = moods.find((m) => String(m.id) === wanted) || moods.find((m) => m.waiting) || moods[0];
-    setPref("mood", String(mood.id));
-    const { tracks } = await api("queue?mood=" + mood.id);
-    if (mine !== renderId) return;
-    const folders = status ? status.folders : [mood.folder];
-    listen = { mood, tracks, at: 0, errors: 0 };
+  // The Listen page is built once and stays in the document, so the YouTube player
+  // keeps playing while you look at another page. There it shrinks to a corner.
+  function layout(onListen) {
+    view.hidden = onListen;
+    listenView.hidden = !onListen && !listen;
+    listenView.classList.toggle("mini", !onListen);
+  }
 
-    view.innerHTML = `<div class="chips">${moods.map((m) =>
-      `<a class="chip${m.id === mood.id ? " on" : ""}" href="#/listen/${m.id}">${esc(m.name)}<b>${m.waiting || ""}</b></a>`).join("")}</div>
+  function buildListen() {
+    if (document.getElementById("slot")) return;
+    listenView.innerHTML = `<div class="chips" id="moodChips"></div>
       <div class="listen">
         <section class="now" aria-label="Now playing">
-          <div class="player"><div id="frame"></div></div>
+          <div class="player" id="slot"><div id="frame"></div>
+            <div class="mini-bar"><a href="#/" id="miniTitle"></a><button class="btn small" id="miniClose" aria-label="Stop the player">Stop</button></div></div>
           <h1 id="nowTitle"></h1><div class="meta" id="nowMeta"></div>
           <div class="actions">
             <button class="btn primary" id="keepBtn">Keep</button>
-            <select id="folder" aria-label="Playlist folder to keep into">${options(folders, mood.folder)}</select>
+            <select id="folder" aria-label="Playlist folder to keep into"></select>
             <button class="btn" id="skipBtn">Skip</button>
             <button class="btn" id="nextBtn">Later</button>
           </div>
           <div class="meta" id="note" role="status"></div>
           <div class="box" id="whyBox"><div class="label">Because you have</div><ul class="why" id="why"></ul></div>
-          <div class="keys"><kbd>K</kbd> keep · <kbd>S</kbd> skip · <kbd>L</kbd> later</div>
+          <div class="keys" id="keys"></div>
         </section>
         <section aria-label="Queue">
           <div class="queue-head"><h2 id="queueTitle"></h2>
@@ -136,20 +142,80 @@
     document.getElementById("keepBtn").addEventListener("click", () => judge("keep"));
     document.getElementById("skipBtn").addEventListener("click", () => judge("skip"));
     document.getElementById("nextBtn").addEventListener("click", () => play(listen.at + 1, true));
+    document.getElementById("folder").addEventListener("change", (e) => { if (isRadio()) setPref("folder", e.target.value); });
     document.getElementById("roundBtn").addEventListener("click", () =>
-      api(`moods/${mood.id}/generate`, { method: "POST" }).then(() => watchRound(mine)).catch(fail));
+      api(`moods/${listen.mood.id}/generate`, { method: "POST" }).then(() => watchRound(renderId)).catch(fail));
     document.getElementById("queue").addEventListener("click", (e) => {
       const row = e.target.closest(".track");
       if (row) play(listen.tracks.findIndex((t) => t.vid === row.dataset.vid), true);
     });
+    document.getElementById("miniClose").addEventListener("click", closeListen);
+  }
+
+  function closeListen() {
+    stopPlayer();
+    listen = null;
+    listenView.innerHTML = "";
+    listenView.hidden = true;
+  }
+
+  async function listenPage(moodArg) {
+    const mine = renderId;
+    if (listen) layout(true);  // the page is already built: show it at once and refresh around the player
+    else { view.innerHTML = `<p class="empty">Loading…</p>`; layout(false); }
+    const [{ moods }, status] = await Promise.all([api("moods"), refreshStatus()]);
+    if (mine !== renderId) return;
+    const wanted = moodArg || (listen ? String(listen.mood.id) : prefs.mood);
+    const radio = !!wanted && wanted.startsWith(RADIO);
+    if (!moods.length && !radio) {
+      closeListen(); layout(false);
+      view.innerHTML = `<p class="empty">No moods yet. <a href="#/moods"><u>Add one</u></a> to get recommendations, or <a href="#/search"><u>search</u></a> for a song.</p>`; return;
+    }
+    const folders = status ? status.folders : [];
+    let mood, tracks;
+    if (radio && listen && listen.mood.id === wanted) ({ mood, tracks } = listen);  // back on the station that is playing
+    else if (radio) {
+      mood = { id: wanted, name: "Radio", folder: folders.includes(prefs.folder) ? prefs.folder : folders[0] };
+      ({ tracks } = await api("radio?vid=" + encodeURIComponent(wanted.slice(RADIO.length))));
+    } else {
+      mood = moods.find((m) => String(m.id) === wanted) || moods.find((m) => m.waiting) || moods[0];
+      setPref("mood", String(mood.id));
+      ({ tracks } = await api("queue?mood=" + mood.id));
+    }
+    if (mine !== renderId) return;
+    // A track that is playing stays where it is, even when a new round has dropped it from the queue.
+    const playing = listen && listen.mood.id === mood.id && player ? listen.tracks[listen.at] : null;
+    let at = playing ? tracks.findIndex((t) => t.vid === playing.vid) : 0;
+    if (at < 0) { tracks.unshift(playing); at = 0; }
+    listen = { mood, tracks, at, errors: 0 };
+
+    buildListen();
+    layout(true);
+    document.getElementById("moodChips").innerHTML = moods.map((m) =>
+      `<a class="chip${m.id === mood.id ? " on" : ""}" href="#/listen/${m.id}">${esc(m.name)}<b>${(m.id === mood.id ? tracks.length : m.waiting) || ""}</b></a>`).join("")
+      + (radio ? `<a class="chip on" href="#/listen/${esc(mood.id)}">Radio<b>${tracks.length || ""}</b></a>` : "");
+    if (!radio || !playing) document.getElementById("folder").innerHTML = options(folders.length ? folders : [mood.folder], mood.folder);
+    document.getElementById("note").textContent = "";
+    // A radio has nothing to rule on: a song is kept or just played, and there are no rounds.
+    document.getElementById("skipBtn").hidden = document.getElementById("roundBtn").hidden = document.getElementById("roundNote").hidden = radio;
+    document.getElementById("nextBtn").textContent = radio ? "Next" : "Later";
+    document.getElementById("keys").innerHTML = radio ? "<kbd>K</kbd> keep · <kbd>L</kbd> next" : "<kbd>K</kbd> keep · <kbd>S</kbd> skip · <kbd>L</kbd> later";
     drawQueue();
+    if (radio) {
+      if (!tracks.length) stopPlayer();
+      else if (!player) await startPlayer(mine, true);
+      else if (!playing) play(0, true);
+      return;
+    }
     // A mood that has never had a round starts its first one by itself.
     if (!tracks.length && !mood.round && !mood.generated_at && !mood.error) {
       try { await api(`moods/${mood.id}/generate`, { method: "POST" }); mood.round = { done: 0, total: 0 }; } catch (err) { fail(err); }
     }
     showRound(mood);
     if (mood.round) watchRound(mine);
-    if (tracks.length) await startPlayer(mine);
+    if (!tracks.length) stopPlayer();
+    else if (!player) await startPlayer(mine);
+    else if (!playing) play(0, false);
   }
 
   function showRound(mood) {
@@ -177,15 +243,20 @@
 
   function drawQueue() {
     const { tracks, at } = listen;
-    document.getElementById("queueTitle").textContent = tracks.length ? tracks.length + " waiting" : "Queue";
+    const radio = isRadio();
+    document.getElementById("queueTitle").textContent = radio ? "Up next" : tracks.length ? tracks.length + " waiting" : "Queue";
     document.getElementById("queue").innerHTML = tracks.map((t, i) => `<button class="track${i === at ? " on" : ""}" data-vid="${esc(t.vid)}">
       <img loading="lazy" alt="" src="${thumb(t.vid)}">
       <span><strong>${esc(t.title)}</strong><span class="meta">${esc(t.uploader || "")}</span></span>
-      <span class="meta">${clock(t.duration)}</span></button>`).join("") || `<p class="empty">Nothing waiting in this mood.</p>`;
+      <span class="meta">${t.have ? "in library · " : ""}${clock(t.duration)}</span></button>`).join("")
+      || `<p class="empty">${radio ? "YouTube Music has no radio for this song." : "Nothing waiting in this mood."}</p>`;
     const t = tracks[at];
     document.querySelector(".now").style.display = t ? "" : "none";
     if (!t) return;
-    document.getElementById("nowTitle").textContent = t.title;
+    const keepBtn = document.getElementById("keepBtn");
+    keepBtn.disabled = !!t.have;
+    keepBtn.textContent = t.have ? "In library" : "Keep";
+    document.getElementById("nowTitle").textContent = document.getElementById("miniTitle").textContent = t.title;
     document.getElementById("nowMeta").innerHTML = `${esc(t.uploader || "")}${t.duration ? " · " + clock(t.duration) : ""} · <a href="https://www.youtube.com/watch?v=${esc(t.vid)}" target="_blank" rel="noopener"><u>YouTube</u></a>`;
     document.getElementById("whyBox").style.display = t.why.length ? "" : "none";
     document.getElementById("why").innerHTML = t.why.map((w) => `<li>${esc(w)}</li>`).join("");
@@ -200,13 +271,19 @@
   }
 
   async function judge(verdict) {
-    const t = listen && listen.tracks[listen.at];
-    if (!t) return;
+    const t = listen && listen.tracks[listen.at], radio = isRadio();
+    if (!t || t.have || (radio && verdict !== "keep")) return;
     const note = document.getElementById("note"), folder = document.getElementById("folder").value;
     try {
-      await api("verdict", { method: "POST", body: { vid: t.vid, verdict, mood: listen.mood.id, folder } });
+      await api("verdict", { method: "POST", body: { vid: t.vid, verdict, mood: radio ? null : listen.mood.id, folder } });
     } catch (err) { note.innerHTML = `<span class="error">${esc(err.message)}</span>`; return; }
     note.innerHTML = verdict === "keep" ? `<span class="ok">Kept “${esc(t.title)}” in ${esc(folder)}.</span>` : `Skipped “${esc(t.title)}”.`;
+    if (radio) {  // the song keeps playing and stays in the station
+      t.have = true;
+      if (listen.tracks[listen.at] === t) drawQueue();
+      refreshStatus();
+      return;
+    }
     listen.tracks.splice(listen.at, 1);
     listen.errors = 0;
     document.querySelector(".chip.on b").textContent = listen.tracks.length || "";
@@ -229,19 +306,21 @@
   }
 
   function stopPlayer() {
-    document.getElementById("audio")?.pause();  // an <audio> taken off the page would keep playing
     if (player) { try { player.destroy(); } catch { /* frame already gone */ } player = null; }
   }
 
-  async function startPlayer(mine) {
+  async function startPlayer(mine, autoplay) {
     await loadYouTubeApi();
-    if (mine !== renderId || !document.getElementById("frame") || !listen.tracks.length) return;
+    if (mine !== renderId || player || !listen || !listen.tracks.length) return;
+    if (!document.getElementById("frame")) document.getElementById("slot").insertAdjacentHTML("afterbegin", '<div id="frame"></div>');
     player = new YT.Player("frame", {
-      host: "https://www.youtube-nocookie.com", videoId: listen.tracks[listen.at].vid,
-      playerVars: { rel: 0, playsinline: 1, origin: location.origin },
+      // The plain youtube.com player, not youtube-nocookie: it can use the browser's YouTube sign-in,
+      // which YouTube asks for when it takes the network for a bot.
+      host: "https://www.youtube.com", videoId: listen.tracks[listen.at].vid,
+      playerVars: { rel: 0, playsinline: 1, origin: location.origin, autoplay: autoplay ? 1 : 0 },
       events: {
         onStateChange: (e) => {
-          if (e.data === YT.PlayerState.PLAYING) listen.errors = 0;
+          if (e.data === YT.PlayerState.PLAYING) { listen.errors = 0; document.getElementById("audio")?.pause(); }  // one source at a time
           if (e.data === YT.PlayerState.ENDED) play(listen.at + 1, true);  // unjudged tracks stay in the queue
         },
         onError: () => {  // some uploads refuse to play outside youtube.com
@@ -253,26 +332,57 @@
     });
   }
 
+  // ---------- Search: any song on YouTube Music, played as a radio ----------
+  async function searchPage(q) {
+    const mine = renderId;
+    q = (q || "").trim();
+    view.innerHTML = `<h1>Search</h1><p class="sub">Any song on YouTube Music. Pick one and it plays, followed by a radio of songs like it.</p>
+      <form class="inline" id="searchForm"><input type="search" id="searchInput" placeholder="Song, artist or album" autocomplete="off" aria-label="Search songs" value="${esc(q)}">
+      <button class="btn primary">Search</button></form><div id="results"></div>`;
+    const input = document.getElementById("searchInput"), results = document.getElementById("results");
+    document.getElementById("searchForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const next = "#/search/" + encodeURIComponent(input.value.trim());
+      if (location.hash === next) route(); else location.hash = next;
+    });
+    results.addEventListener("click", (e) => {
+      const row = e.target.closest(".track");
+      if (row) location.hash = "#/listen/" + RADIO + row.dataset.vid;
+    });
+    if (!q) { input.focus(); return; }
+    if (!found || found.q !== q) {
+      results.innerHTML = `<p class="empty">Searching…</p>`;
+      const { tracks } = await api("search?q=" + encodeURIComponent(q));
+      found = { q, tracks };
+      if (mine !== renderId) return;
+    }
+    results.innerHTML = found.tracks.map((t) => `<button class="track" data-vid="${esc(t.vid)}">
+      <img loading="lazy" alt="" src="${thumb(t.vid)}">
+      <span><strong>${esc(t.title)}</strong><span class="meta">${esc(t.uploader || "")}</span></span>
+      <span class="meta">${t.have ? "in library · " : ""}${clock(t.duration)}</span></button>`).join("") || `<p class="empty">No songs found.</p>`;
+  }
+
   // ---------- Library: your own music, played from the files ----------
   async function libraryPage(playlistArg) {
     const mine = renderId;
     refreshStatus();
     const wanted = playlistArg || prefs.playlist;
-    const data = await api("library" + (wanted ? "?playlist=" + encodeURIComponent(wanted) : ""));
+    const [data, status] = await Promise.all([api("library" + (wanted ? "?playlist=" + encodeURIComponent(wanted) : "")), api("status")]);
     if (mine !== renderId) return;
     if (!data.playlists.length) { view.innerHTML = `<p class="empty">No library found. Set beets_db in tunes.json.</p>`; return; }
     setPref("playlist", data.playlist);
     const tracks = data.tracks.filter((t) => t.playable);
     const total = data.playlists.reduce((n, p) => n + p.tracks, 0);
-    const chips = `<div class="chips">${[{ name: "*", label: "All", tracks: total }, ...data.playlists].map((p) =>
-      `<a class="chip${p.name === data.playlist ? " on" : ""}" href="#/library/${encodeURIComponent(p.name)}">${esc(p.label || p.name)}<b>${p.tracks}</b></a>`).join("")}</div>`;
+    const targets = [...new Set([...status.folders, ...data.playlists.map((p) => p.name)])];
+    const chips = `<div class="chips" id="libChips">${[{ name: "*", label: "All", tracks: total }, ...data.playlists].map((p) =>
+      `<a class="chip${p.name === data.playlist ? " on" : ""}" data-name="${esc(p.name)}" href="#/library/${encodeURIComponent(p.name)}">${esc(p.label || p.name)}<b>${p.tracks}</b></a>`).join("")}</div>`;
     if (!tracks.length) {
       view.innerHTML = chips + `<p class="empty">${data.tracks.length} tracks here, but their files are not on this machine. Set library_dir in tunes.json.</p>`;
       return;
     }
-    lib = { tracks, order: [], pos: 0, shuffle: prefs.shuffle !== false, errors: 0 };
-    view.innerHTML = chips + `<div class="listen">
-        <section class="now deck" aria-label="Now playing">
+    lib = { tracks, order: [], pos: 0, shuffle: prefs.shuffle !== false, errors: 0, playlist: data.playlist };
+    view.innerHTML = chips + `<div class="listen lib">
+        <section class="now deck" id="libDeck" aria-label="Now playing">
           <div class="glow" id="libGlow" aria-hidden="true"></div>
           <div class="cover"><img id="libCover" alt=""></div>
           <h1 id="libTitle"></h1><div class="meta" id="libArtist"></div>
@@ -285,20 +395,25 @@
             <button class="round" id="nextBtn" title="Next (N)" aria-label="Next">${ICON.next}</button>
             <a class="round" id="saveBtn" title="Save to this device" aria-label="Save to this device">${ICON.save}</a>
           </div>
+          ${status.library_edit ? `<div class="manage">
+            <select id="moveTo" aria-label="Move this track to another playlist">${targets.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("")}</select>
+            <button class="btn small" id="moveBtn">Move</button>
+            <button class="btn small danger" id="deleteBtn">Delete</button>
+          </div>` : ""}
           <div class="meta" id="note" role="status"></div>
           <audio id="audio" preload="metadata"></audio>
         </section>
         <section aria-label="Tracks">
-          <div class="queue-head"><h2>${tracks.length} tracks</h2>
-            <input class="filter" type="search" id="libFilter" placeholder="Filter" autocomplete="off" aria-label="Filter tracks"></div>
+          <div class="queue-head"><h2 id="libCount">${tracks.length} tracks</h2>
+            <input class="filter" type="search" id="libFilter" placeholder="Search title or artist" autocomplete="off" aria-label="Search tracks"></div>
           <div id="libList">${tracks.map((t, i) => `<button class="track square" data-i="${i}">
             <img loading="lazy" alt="" src="${art(t.id)}">
             <span><strong>${esc(t.title)}</strong><span class="meta">${esc(t.artist || "")}</span></span>
             <span class="meta">${clock(t.length)}</span></button>`).join("")}</div>
         </section>
       </div>`;
-    // A track without an embedded cover keeps an empty tile instead of a broken picture.
-    view.addEventListener("error", (e) => { if (e.target.tagName === "IMG") e.target.style.visibility = "hidden"; }, true);
+    // A track without an embedded cover shows the default one.
+    view.addEventListener("error", (e) => { if (e.target.tagName === "IMG" && !e.target.src.endsWith(NO_COVER)) e.target.src = NO_COVER; }, true);
     const seek = document.getElementById("seek"), playBtn = document.getElementById("playBtn");
     let dragging = false;
     const showTime = (sec) => {
@@ -315,6 +430,7 @@
     audio.addEventListener("playing", () => { lib.errors = 0; });
     audio.addEventListener("timeupdate", () => { if (!dragging) showTime(audio.currentTime); });
     audio.addEventListener("durationchange", () => { document.getElementById("durTime").textContent = clock(audio.duration); });
+    audio.addEventListener("play", () => { if (player && typeof player.pauseVideo === "function") player.pauseVideo(); });  // one source at a time
     for (const ev of ["play", "pause"]) audio.addEventListener(ev, () => {
       playBtn.innerHTML = audio.paused ? ICON.play : ICON.pause;
       playBtn.setAttribute("aria-label", audio.paused ? "Play" : "Pause");
@@ -331,10 +447,21 @@
       setPref("shuffle", lib.shuffle);
       libOrder(lib.order[lib.pos]);
     });
+    document.getElementById("deleteBtn")?.addEventListener("click", () => {
+      const t = libTrack();
+      if (confirm(`Delete “${t.title}” from the library? The file is deleted too.`)) libEdit(t, api(`library/${t.id}`, { method: "DELETE" }), null);
+    });
+    document.getElementById("moveBtn")?.addEventListener("click", () => {
+      const t = libTrack(), to = document.getElementById("moveTo").value;
+      if (to !== t.playlist) libEdit(t, api(`library/${t.id}/move`, { method: "POST", body: { playlist: to } }), to);
+    });
     document.getElementById("libList").addEventListener("click", (e) => {
       const row = e.target.closest(".track");
       if (row) libPlay(lib.order.indexOf(Number(row.dataset.i)), true);
     });
+    // On a phone the player stays pinned above the list: the list needs its height to sit right under it.
+    const deck = document.getElementById("libDeck");
+    new ResizeObserver(() => deck.parentElement.style.setProperty("--deck-h", deck.offsetHeight + "px")).observe(deck);
     document.getElementById("libFilter").addEventListener("input", (e) => {
       const needle = e.target.value.trim().toLowerCase();
       document.querySelectorAll("#libList .track").forEach((row) => {
@@ -351,11 +478,41 @@
   }
 
   const libTrack = () => lib.tracks[lib.order[lib.pos]];
+
+  // After a delete (to = null) or a move: the track leaves this list unless it still belongs to it.
+  async function libEdit(t, request, to) {
+    const mine = lib, note = document.getElementById("note"), buttons = document.querySelectorAll(".manage button");
+    buttons.forEach((b) => { b.disabled = true; });
+    note.textContent = to ? `Moving to ${to}…` : "Deleting…";
+    try { await request; } catch (err) {
+      if (lib === mine) { note.innerHTML = `<span class="error">${esc(err.message)}</span>`; buttons.forEach((b) => { b.disabled = false; }); }
+      return;
+    }
+    if (lib !== mine) return;
+    buttons.forEach((b) => { b.disabled = false; });
+    note.textContent = to ? `Moved “${t.title}” to ${to}.` : `Deleted “${t.title}”.`;
+    const from = t.playlist;
+    t.playlist = to;
+    document.querySelectorAll("#libChips .chip").forEach((chip) => {
+      const b = chip.querySelector("b"), name = chip.dataset.name;
+      if (name === from || (name === "*" && !to)) b.textContent = Number(b.textContent) - 1;
+      if (name === to) b.textContent = Number(b.textContent) + 1;
+    });
+    if (to && lib.playlist === "*") return;
+    t.gone = true;
+    const i = lib.tracks.indexOf(t), at = lib.order.indexOf(i), current = libTrack() === t;
+    document.querySelector(`#libList .track[data-i="${i}"]`)?.remove();
+    lib.order.splice(at, 1);
+    if (at < lib.pos) lib.pos--;
+    document.getElementById("libCount").textContent = `${lib.order.length} tracks`;
+    if (!lib.order.length) return route();
+    if (current) libPlay(lib.pos, !document.getElementById("audio").paused);
+  }
   function libToggle() { const a = document.getElementById("audio"); a.paused ? a.play().catch(() => {}) : a.pause(); }
 
   // The play order: the list as shown, or a fresh shuffle. `current` (a track index) keeps its place as "now".
   function libOrder(current) {
-    const order = lib.tracks.map((_, i) => i);
+    const order = lib.tracks.map((_, i) => i).filter((i) => !lib.tracks[i].gone);  // gone: deleted or moved away
     if (lib.shuffle) for (let i = order.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [order[i], order[j]] = [order[j], order[i]];
@@ -368,7 +525,7 @@
   }
 
   function libPlay(pos, autoplay) {
-    const n = lib.tracks.length;
+    const n = lib.order.length;
     lib.pos = ((pos % n) + n) % n;
     const t = libTrack(), audio = document.getElementById("audio");
     audio.src = `/media/${t.id}?token=${encodeURIComponent(store.get(TOKEN_KEY))}`;
@@ -381,12 +538,14 @@
     const seek = document.getElementById("seek");
     seek.value = 0; seek.style.setProperty("--p", "0%");
     const cover = document.getElementById("libCover");
-    cover.style.visibility = ""; cover.src = art(t.id);
+    cover.src = art(t.id);
+    const moveTo = document.getElementById("moveTo");
+    if (moveTo) moveTo.value = t.playlist;
     document.getElementById("libGlow").style.backgroundImage = `url("${art(t.id)}")`;
     document.querySelector("#libList .track.on")?.classList.remove("on");
     const row = document.querySelector(`#libList .track[data-i="${lib.order[lib.pos]}"]`);
     row.classList.add("on");
-    if (autoplay && !row.hidden) row.scrollIntoView({ block: "nearest" });
+    if (autoplay && !row.hidden) row.scrollIntoView({ block: "start", behavior: "smooth" });  // the playing track leads the list
     if ("mediaSession" in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: t.title, artist: t.artist || "", artwork: [{ src: art(t.id) }] });
   }
 
@@ -398,7 +557,7 @@
     const folders = status ? status.folders : [];
     view.innerHTML = `<h1>Moods</h1><p class="sub">A mood starts from seeds: a library playlist, pasted YouTube links, and what you keep in it. A round asks YouTube what plays next to them.</p>
       <div class="box rows">${moods.map((m) => `<div class="row"><div class="grow"><a href="#/moods/${m.id}"><strong>${esc(m.name)}</strong></a>
-        <div class="meta">${[m.playlist ? "playlist " + esc(m.playlist) : "", m.seeds ? m.seeds + " pasted seeds" : "", m.kept + " kept", m.waiting + " waiting",
+        <div class="meta">${[m.playlist === "*" ? "all playlists" : m.playlist ? "playlist " + esc(m.playlist) : "", m.seeds ? m.seeds + " pasted seeds" : "", m.kept + " kept", m.waiting + " waiting",
           m.round ? "round running" : m.generated_at ? "last round " + ago(m.generated_at) : "no round yet"].filter(Boolean).join(" · ")}${
           m.error ? ` · <span class="error">${esc(m.error)}</span>` : ""}</div></div>
         <button class="btn small" data-round="${m.id}"${m.round ? " disabled" : ""}>New round</button>
@@ -407,8 +566,8 @@
       <form class="form box" id="addForm" style="margin-top:12px">
         <div class="line"><input id="moodName" placeholder="Name, e.g. sunday jazz" maxlength="40" autocomplete="off" aria-label="Mood name"></div>
         <div class="line"><label class="meta" for="moodPlaylist">Seed from playlist</label>
-          <select id="moodPlaylist"><option value="">None</option>${options(folders)}</select>
-          <label class="meta" for="moodFolder">Keep into</label><select id="moodFolder">${options(folders, "misc")}</select></div>
+          <select id="moodPlaylist"><option value="">None</option><option value="*">All playlists</option>${options(folders)}</select>
+          <label class="meta" for="moodFolder">Keep into</label><select id="moodFolder">${options(folders)}</select></div>
         <textarea id="moodSeeds" placeholder="YouTube links of tracks that define the mood, one per line (optional when a playlist is chosen)" aria-label="Seed links"></textarea>
         <div class="line"><button class="btn primary" id="addBtn">Add mood</button></div>
       </form>`;
@@ -432,7 +591,7 @@
     const mine = renderId;
     const draw = (m) => {
       if (mine !== renderId) return;
-      view.innerHTML = `<h1>${esc(m.name)}</h1><p class="sub">${m.playlist ? "Seeded from the playlist " + esc(m.playlist) + ", plus" : "Seeded from"} the links below and what you keep in this mood. Keeps go to ${esc(m.folder)}.</p>
+      view.innerHTML = `<h1>${esc(m.name)}</h1><p class="sub">${m.playlist === "*" ? "Seeded from every playlist, plus" : m.playlist ? "Seeded from the playlist " + esc(m.playlist) + ", plus" : "Seeded from"} the links below and what you keep in this mood. Keeps go to ${esc(m.folder)}.</p>
         <form class="form" id="seedForm"><textarea id="seedText" placeholder="YouTube links or video ids, one per line" aria-label="Seed links"></textarea>
           <div class="line"><button class="btn primary">Add seeds</button><a class="btn" href="#/listen/${m.id}">Listen</a>
           <div class="grow"></div><button type="button" class="btn danger" id="removeMood">Remove mood</button></div></form>
@@ -489,18 +648,19 @@
   // ---------- routing ----------
   async function route() {
     const mine = ++renderId;
-    stopPlayer();
-    listen = null;
+    document.getElementById("audio")?.pause();  // an <audio> taken off the page would keep playing
     lib = null;
     const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
     const section = parts[0] || "listen";
     document.querySelectorAll(".nav a").forEach((a) => a.classList.toggle("on", a.dataset.nav === section));
-    view.innerHTML = `<p class="empty">Loading…</p>`;
+    onListen = section === "listen";
+    if (!onListen) { layout(false); view.innerHTML = `<p class="empty">Loading…</p>`; }
     window.scrollTo(0, 0);
     try {
       await loadPrefs();
       if (mine !== renderId) return;
       if (section === "listen") await listenPage(parts[1]);
+      else if (section === "search") await searchPage(parts[1]);
       else if (section === "library") await libraryPage(parts[1]);
       else if (section === "moods" && parts[1]) await moodPage(parts[1]);
       else if (section === "moods") await moodsPage();
@@ -509,6 +669,7 @@
     } catch (err) {
       if (mine === renderId && err.message !== "Token required") {
         const offline = err instanceof TypeError;  // fetch could not reach the server
+        layout(false);
         view.innerHTML = `<p class="error" role="alert">${esc(offline ? "Cannot reach Tunes. It only answers on the home network." : err.message)}</p>
           <p class="empty"><button class="btn" id="retry">Try again</button></p>`;
         document.getElementById("retry").addEventListener("click", route);
@@ -517,7 +678,7 @@
   }
 
   document.addEventListener("keydown", (e) => {
-    if ((!listen && !lib) || e.metaKey || e.ctrlKey || e.altKey || /^(INPUT|TEXTAREA|SELECT|AUDIO)$/.test(document.activeElement.tagName)) return;
+    if ((!(listen && onListen) && !lib) || e.metaKey || e.ctrlKey || e.altKey || /^(INPUT|TEXTAREA|SELECT|AUDIO)$/.test(document.activeElement.tagName)) return;
     const key = e.key.toLowerCase();
     if (lib) {
       if (key === "n") libPlay(lib.pos + 1, true);

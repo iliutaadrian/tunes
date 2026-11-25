@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import time
 import sys
 import tempfile
 import threading
@@ -83,7 +84,13 @@ class AppTest(unittest.TestCase):
             self.downloaded.append((v, folder))
             return os.path.join(self.music, folder, v + ".m4a")
 
-        self.app = tunes.App(cfg, fetch_mix=fetch, download=download)
+        def search(query):
+            if query == "down":
+                raise RuntimeError("no network")
+            return [entry(40), entry(41)]
+
+        self.app = tunes.App(cfg, fetch_mix=fetch, download=download, search_music=search,
+                             fetch_radio=lambda v: [e for e in (entry(40), entry(42)) if v == vid(40)])
 
     def call(self, method, path, body=None, q=None, token=TOKEN):
         return self.app.api(method, "/api/" + path, q or {}, body or {}, token)
@@ -153,6 +160,43 @@ class AppTest(unittest.TestCase):
         self.assertEqual(self.app.cover("1"), (picture, "image/jpeg"))
         self.assertIsNone(self.app.cover("2"))   # not an mp4 at all
         self.assertIsNone(self.app.cover("99"))
+
+    def test_tracks_are_removed_and_moved_through_beets(self):
+        self.beets([(1, "Electro", "Electro/a/one.m4a", True), (2, "Electro", "Electro/a/two.m4a", True)])
+        self.assertEqual(self.call("DELETE", "library/1")[0], 400)        # no beets command configured
+        ran, root = [], self.app.library_dir
+
+        def beet(cmd):  # stands in for beets: the same change to its database and to the files
+            ran.append(cmd[1:])
+            item = int(cmd[-1].split(":")[1]) if cmd[1] != "modify" else int(cmd[-2].split(":")[1])
+            con = sqlite3.connect(self.app.cfg["beets_db"])
+            if cmd[1] == "remove":
+                os.remove(os.path.join(root, "Electro/a/one.m4a"))
+                con.execute("DELETE FROM items WHERE id = ?", (item,))
+            elif cmd[1] == "modify":
+                con.execute("UPDATE item_attributes SET value = ? WHERE entity_id = ?", (cmd[-1].split("=")[1], item))
+            else:
+                os.makedirs(os.path.join(root, "misc/a"))
+                os.rename(os.path.join(root, "Electro/a/two.m4a"), os.path.join(root, "misc/a/two.m4a"))
+                con.execute("UPDATE items SET path = ? WHERE id = ?", (b"misc/a/two.m4a", item))
+            con.commit()
+            con.close()
+
+        self.app.beets, self.app.run_beet = ["beet"], beet
+        self.app.cfg.update(import_cmd=["true"], auto_import_after=600)
+        self.assertEqual(self.call("DELETE", "library/9")[0], 404)
+        self.assertEqual(self.call("POST", "library/2/move", {"playlist": "../etc"})[0], 400)
+        self.assertEqual(ran, [])
+        self.assertFalse(self.app.auto_import_due())
+        self.assertEqual(self.call("DELETE", "library/1"), (200, {"ok": True}))
+        self.assertEqual(self.call("POST", "library/2/move", {"playlist": "misc"}), (200, {"ok": True, "playlist": "misc"}))
+        self.assertEqual(ran, [["remove", "-d", "-f", "id:1"], ["modify", "-y", "-M", "-W", "id:2", "playlist=misc"], ["move", "id:2"]])
+        out = self.call("GET", "library", q={"playlist": "*"})[1]
+        self.assertEqual([(t["id"], t["playlist"], t["playable"]) for t in out["tracks"]], [(2, "misc", True)])
+        self.assertFalse(self.app.auto_import_due())                      # still inside the quiet time
+        self.assertTrue(self.app.auto_import_due(now=time.time() + 700))  # then the import lets Plex follow
+        self.app.sync_state["running"] = True
+        self.assertEqual(self.call("DELETE", "library/2")[0], 409)        # never while the import runs
 
     def test_media_file_stays_inside_the_library(self):
         self.beets([(1, "Electro", "Electro/a/one.m4a", True), (2, "Electro", "../state.db", False),
@@ -314,6 +358,39 @@ class AppTest(unittest.TestCase):
         self.mixes = {vid(901): [entry(10), entry(11), entry(12)], vid(902): [entry(10), entry(11), entry(12)]}
         self.app.generate(mood_id)
         self.assertEqual(self.queue(mood_id), [vid(12)])  # 10 and 11 are already in the library
+
+        everything = self.call("POST", "moods", {"name": "random", "playlist": "*", "folder": "misc"})[1]["id"]
+        self.app.cfg["seeds_per_round"] = 40
+        seeds = self.app.seeds_for(self.app.mood(everything), [s for t in self.app.library()[1].values() for s in t])
+        self.assertEqual({s["id"] for s in seeds}, {vid(901), vid(902), vid(10)})
+
+    def test_search_and_radio_offer_songs_that_can_be_kept(self):
+        status, out = self.call("GET", "search", q={"q": " some song "})
+        self.assertEqual((status, [t["vid"] for t in out["tracks"]]), (200, [vid(40), vid(41)]))
+        self.assertEqual(out["tracks"][0]["have"], False)
+        self.assertEqual(self.call("GET", "search", q={"q": " "})[0], 400)
+        self.assertEqual(self.call("GET", "search", q={"q": "down"})[0], 502)
+        self.assertEqual(self.call("GET", "radio", q={"vid": "nope"})[0], 400)
+        self.assertEqual([t["vid"] for t in self.call("GET", "radio", q={"vid": vid(40)})[1]["tracks"]], [vid(40), vid(42)])
+        # A found song is kept like a recommended one, with no mood, and is then marked as in the library.
+        self.assertEqual(self.call("POST", "verdict", {"vid": vid(42), "verdict": "keep", "mood": None, "folder": "misc"})[0], 200)
+        self.app.run_next_download()
+        self.assertEqual(self.downloaded, [(vid(42), "misc")])
+        self.assertEqual([t["have"] for t in self.call("GET", "radio", q={"vid": vid(40)})[1]["tracks"]], [False, True])
+        # Searching again does not undo the verdict.
+        self.call("POST", "verdict", {"vid": vid(41), "verdict": "skip"})
+        self.call("GET", "search", q={"q": "some song"})
+        with self.app.connect() as con:
+            self.assertEqual(con.execute("SELECT verdict FROM tracks WHERE vid = ?", (vid(41),)).fetchone()[0], "skipped")
+
+    def test_youtube_music_rows_become_entries(self):
+        rows = [{"videoId": vid(1), "title": "A", "artists": [{"name": "X"}, {"name": "Y"}], "duration_seconds": 200},
+                {"videoId": vid(2), "title": "B", "artists": None, "length": "1:02:03"},
+                {"videoId": None, "title": "no video"}]
+        self.assertEqual(tunes.music_entries(rows), [
+            {"id": vid(1), "title": "A", "uploader": "X, Y", "duration": 200},
+            {"id": vid(2), "title": "B", "uploader": "", "duration": 3723}])
+        self.assertEqual(tunes.clock_seconds(None), 0)
 
     def test_import_legacy(self):
         src = os.path.join(self.tmp.name, "legacy")
