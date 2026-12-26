@@ -38,7 +38,7 @@ Three honest reasons:
 |---|---|
 | 🎚 **Moods** | A mood is a named set of seeds: a library playlist, pasted YouTube links, and the tracks you keep in that mood. Each mood has its own queue and its own default folder for Keep. |
 | 🔁 **Rounds** | **New round** reads the YouTube Mix of each seed (up to `seeds_per_round`) and ranks the tracks that two or more seeds agree on. Rounds run in the background, one at a time. Mixes are cached, and each round samples the seeds in a new random order. |
-| 👂 **Listen, then decide** | The queue plays in an embedded YouTube player, best track first. **Keep** downloads the audio into the playlist folder you pick. **Skip** removes the track for good. **Later** moves on with no verdict. Keys: `K`, `S`, `L`. |
+| 👂 **Listen, then decide** | The queue plays in an embedded YouTube player, best track first. **Keep** downloads the audio into the playlist folder you pick; the track plays to its end, then leaves the queue. **Skip** removes the track for good and moves on at once. **Later** moves on with no verdict. Keys: `K`, `S`, `L`. |
 | 💡 **Because you have** | Every track in the queue lists the seeds that recommended it, so you can see why it is there. |
 | ⬇️ **Downloads** | Kept tracks download one at a time with `yt-dlp`, as m4a with metadata and cover embedded. A download is skipped when the disk has less than 5 GB free. The header shows how many downloads are running. |
 | 🔎 **Search and radio** | The Search tab finds any song on YouTube Music (through `ytmusicapi`, no sign-in). Pick one and it plays, followed by a radio of songs like it. **Keep** downloads the playing song without stopping it. Keys: `K` keep, `L` next. |

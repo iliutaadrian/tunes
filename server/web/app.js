@@ -244,7 +244,10 @@
   function drawQueue() {
     const { tracks, at } = listen;
     const radio = isRadio();
-    document.getElementById("queueTitle").textContent = radio ? "Up next" : tracks.length ? tracks.length + " waiting" : "Queue";
+    const waiting = tracks.filter((t) => !t.kept).length;  // a kept track that is still playing waits for nothing
+    document.getElementById("queueTitle").textContent = radio ? "Up next" : waiting ? waiting + " waiting" : "Queue";
+    const count = document.querySelector(".chip.on b");
+    if (count) count.textContent = waiting || "";
     document.getElementById("queue").innerHTML = tracks.map((t, i) => `<button class="track${i === at ? " on" : ""}" data-vid="${esc(t.vid)}">
       <img loading="lazy" alt="" src="${thumb(t.vid)}">
       <span><strong>${esc(t.title)}</strong><span class="meta">${esc(t.uploader || "")}</span></span>
@@ -263,6 +266,11 @@
   }
 
   function play(index, autoplay) {
+    // A kept track plays to its end. It leaves the queue when the player moves on.
+    if (listen && listen.tracks[listen.at]?.kept && index !== listen.at) {
+      listen.tracks.splice(listen.at, 1);
+      if (index > listen.at) index--;
+    }
     if (!listen || !listen.tracks.length) { drawQueue(); stopPlayer(); return; }
     listen.at = ((index % listen.tracks.length) + listen.tracks.length) % listen.tracks.length;
     drawQueue();
@@ -278,15 +286,15 @@
       await api("verdict", { method: "POST", body: { vid: t.vid, verdict, mood: radio ? null : listen.mood.id, folder } });
     } catch (err) { note.innerHTML = `<span class="error">${esc(err.message)}</span>`; return; }
     note.innerHTML = verdict === "keep" ? `<span class="ok">Kept “${esc(t.title)}” in ${esc(folder)}.</span>` : `Skipped “${esc(t.title)}”.`;
-    if (radio) {  // the song keeps playing and stays in the station
+    if (verdict === "keep") {  // the song keeps playing: a radio keeps it in the station, a mood drops it when it ends
       t.have = true;
+      t.kept = !radio;
       if (listen.tracks[listen.at] === t) drawQueue();
       refreshStatus();
       return;
     }
     listen.tracks.splice(listen.at, 1);
     listen.errors = 0;
-    document.querySelector(".chip.on b").textContent = listen.tracks.length || "";
     play(listen.at, true);
     refreshStatus();
   }
