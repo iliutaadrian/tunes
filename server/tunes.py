@@ -1119,6 +1119,11 @@ def make_handler(app):
     return Handler
 
 
+class Server(ThreadingHTTPServer):
+    # A library page asks for dozens of covers at once; the standard queue of 5 overflows.
+    request_queue_size = 128
+
+
 def load_config():
     path = os.environ.get("TUNES_CONFIG") or os.path.join(HERE, "tunes.json")
     with open(path, encoding="utf-8") as f:
@@ -1145,7 +1150,7 @@ def main():
         if not os.path.isdir(app.music_dir):
             raise SystemExit(f"music_dir {app.music_dir} does not exist")
         threading.Thread(target=app.downloader, daemon=True).start()
-    server = ThreadingHTTPServer((cfg.get("bind", "0.0.0.0"), int(cfg.get("port", 8792))), make_handler(app))
+    server = Server((cfg.get("bind", "0.0.0.0"), int(cfg.get("port", 8792))), make_handler(app))
     print(f"tunes on :{server.server_address[1]}", flush=True)
     server.serve_forever()
 

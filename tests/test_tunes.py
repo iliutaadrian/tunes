@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import sqlite3
 import time
 import sys
@@ -63,6 +64,15 @@ class RankTest(unittest.TestCase):
         text = f"https://www.youtube.com/watch?v={vid(1)}&list=x\tA title\nhttps://youtu.be/{vid(2)}\n{vid(3)}\n# note\nnot a video\n{vid(1)}"
         self.assertEqual(tunes.parse_seeds(text), [{"id": vid(1), "title": "A title"}, {"id": vid(2), "title": None},
                                                    {"id": vid(3), "title": None}])
+
+
+class ServerTest(unittest.TestCase):
+    def test_a_page_of_covers_can_connect_at_once(self):
+        server = tunes.Server(("127.0.0.1", 0), tunes.make_handler(None))  # nobody accepts yet, so all of them queue
+        self.addCleanup(server.server_close)
+        for _ in range(80):
+            client = socket.create_connection(server.server_address, timeout=2)
+            self.addCleanup(client.close)
 
 
 class AppTest(unittest.TestCase):
@@ -207,7 +217,7 @@ class AppTest(unittest.TestCase):
 
     def test_media_is_served_in_ranges_and_needs_the_token(self):
         self.beets([(1, "Electro", "Electro/a/one.m4a", True)])
-        server = tunes.ThreadingHTTPServer(("127.0.0.1", 0), tunes.make_handler(self.app))
+        server = tunes.Server(("127.0.0.1", 0), tunes.make_handler(self.app))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
